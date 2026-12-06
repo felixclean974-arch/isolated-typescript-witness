@@ -1,0 +1,141 @@
+name: Offline compiler witness
+on: workflow_dispatch
+permissions: {}
+jobs:
+  witness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      IMAGE: docker.io/library/node@sha256:bbf39cb344bb33c1f2eedb3b45b4a890eecfbac91a4f7bac020a95d4e4ea147e
+      WNAME: witness-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Compile the synthetic input
+        shell: bash
+        run: |
+          export WORKDIR="$RUNNER_TEMP/$WNAME"
+          set -euo pipefail
+          test "$GITHUB_RUN_NUMBER/$GITHUB_RUN_ATTEMPT" = "1/1"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          mkdir -m 700 -- "$WORKDIR"
+          docker info --format '{{.ID}}' > "$WORKDIR/engine"
+          test -s "$WORKDIR/engine"
+          test -z "$(docker ps -aq --filter "name=^/${WNAME}$")"
+          if docker image inspect "$IMAGE" > /dev/null 2>"$WORKDIR/image-check"; then
+            touch "$WORKDIR/image-present"
+          else
+            grep -Ei 'no such (object|image)' "$WORKDIR/image-check" >/dev/null
+            touch "$WORKDIR/image-requested"
+            docker pull --platform=linux/amd64 "$IMAGE"
+          fi
+          curl --fail --silent --show-error --proto '=https' --max-time 60 https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz -o "$WORKDIR/compiler.tgz"
+          python3 - <<'PY'
+          import base64, hashlib, json, os, re, subprocess, tarfile, threading
+          from pathlib import Path
+          
+          def check(ok, label):
+              if not ok:
+                  raise RuntimeError(label)
+          
+          def docker(*args):
+              return subprocess.check_output(['docker', *args], text=True).strip()
+          
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+          
+          base = Path(os.environ['WORKDIR'])
+          src = base / 'inputs'
+          out = base / 'output'
+          src.mkdir()
+          out.mkdir(mode=0o777)
+          out.chmod(0o777)
+          (src / 'lib').mkdir()
+          archive = base / 'compiler.tgz'
+          expected = 'jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=='
+          check(base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode() == expected, 'compiler archive checksum')
+          with tarfile.open(archive, 'r:gz') as package:
+              for member in package:
+                  if not re.fullmatch(r'package/lib/(typescript\.js|lib\.[a-z0-9.]+\.d\.ts)', member.name):
+                      continue
+                  check(member.isfile() and member.size < 20_000_000, 'unexpected compiler member')
+                  with (src / 'lib' / Path(member.name).name).open('xb') as f:
+                      f.write(package.extractfile(member).read())
+          (src / 'temoin.ts').write_bytes(b'const temoin: number = 42;\n')
+          check(digest(src/'temoin.ts') == '59c7ec5c5a7f3a472ed9555e3d52595f3618fa9eb73e144e2004c9c44f3700d7', 'source hash')
+          image = os.environ['IMAGE']
+          image_id = docker('image','inspect','--format','{{.Id}}',image)
+          check(docker('image','inspect','--format','{{.Os}}/{{.Architecture}}',image) == 'linux/amd64','platform')
+          worker = "const fs = require('node:fs');\nconst crypto = require('node:crypto');\nconst readline = require('node:readline');\nconst assert = require('node:assert/strict');\n\nfunction boundary() {\n  const status = fs.readFileSync('/proc/self/status', 'utf8');\n  assert.equal(process.getuid(), 65534);\n  assert.equal(process.getgid(), 65534);\n  for (const key of ['CapEff', 'CapPrm', 'CapBnd', 'CapAmb']) {\n    assert.match(status, new RegExp('^' + key + ':\\\\s*0+$', 'm'));\n  }\n  assert.match(status, /^NoNewPrivs:\\s*1$/m);\n  assert.match(status, /^Seccomp:\\s*2$/m);\n  assert.deepEqual(fs.readdirSync('/sys/class/net'), ['lo']);\n  const rows = fs.readFileSync('/proc/self/mountinfo', 'utf8').trim().split('\\n').map(s => s.split(' '));\n  for (const path of ['/', '/inputs']) {\n    const matches = rows.filter(row => row[4] === path);\n    assert.equal(matches.length, 1);\n    assert.ok(matches[0][5].split(',').includes('ro'));\n  }\n  assert.ok(!rows.some(row => row[4].startsWith('/inputs/')));\n  const src = fs.readFileSync('/inputs/temoin.ts');\n  assert.equal(crypto.createHash('sha256').update(src).digest('hex'), '59c7ec5c5a7f3a472ed9555e3d52595f3618fa9eb73e144e2004c9c44f3700d7');\n  return ['mnt', 'net'].map(ns => fs.readlinkSync('/proc/self/ns/' + ns)).join(' ');\n}\nasync function main() {\n  assert.equal(process.version, 'v22.23.3');\n  const lines = readline.createInterface({input: process.stdin, terminal: false})[Symbol.asyncIterator]();\n  const identity = boundary();\n  console.log('READY ' + identity);\n  assert.equal((await lines.next()).value, 'compile');\n  const ts = require('/inputs/lib/typescript.js');\n  assert.equal(ts.version, '5.9.3');\n  const program = ts.createProgram(['/inputs/temoin.ts'], {\n    target: ts.ScriptTarget.ES2015, lib: ['lib.es5.d.ts'],\n    outDir: '/output', newLine: ts.NewLineKind.LineFeed, noEmitOnError: true\n  });\n  assert.equal(ts.getPreEmitDiagnostics(program).length, 0);\n  assert.equal(program.emit().emitSkipped, false);\n  assert.equal(boundary(), identity);\n  console.log('FINISHED ' + identity);\n  assert.equal((await lines.next()).value, 'close');\n  process.exit(0);\n}\nmain().catch(() => { console.error('Compiler check failed'); process.exit(1); });\n"
+          cid = docker('create','--pull=never','--platform=linux/amd64','--cidfile',str(base/'cid'),
+                       '--name',os.environ['WNAME'],'--label','synthetic.witness='+os.environ['WNAME'],
+                       '--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges',
+                       '--user','65534:65534','--pids-limit','32','--memory','512m','--cpus','1','-i',
+                       '--mount','type=bind,src='+str(src)+',dst=/inputs,readonly,bind-recursive=disabled',
+                       '--mount','type=bind,src='+str(out)+',dst=/output,bind-recursive=disabled',
+                       '--entrypoint','/usr/local/bin/node',image,'-e',worker)
+          check(cid == (base/'cid').read_text().strip() and re.fullmatch('[a-f0-9]{64}',cid), 'container identity')
+          def observe():
+              info=json.loads(docker('inspect',cid))[0]
+              h=info['HostConfig']
+              check(info['Id']==cid and info['Image']==image_id and info['Config']['Image'] in (image,image.removeprefix('docker.io/'),image.removeprefix('docker.io/library/')),'image identity')
+              check(h['NetworkMode']=='none' and not h['PortBindings'] and not h['Privileged'] and h['ReadonlyRootfs'],'boundary')
+              check(h['CapDrop']==['ALL'] and not h['CapAdd'] and 'no-new-privileges' in h['SecurityOpt'],'privileges')
+              check(info['Config']['User']=='65534:65534' and not h['Devices'] and not h['VolumesFrom'],'user/devices')
+              check(sorted((m['Destination'],m['Source'],m['Type'],m['RW']) for m in info['Mounts'])==
+                    [('/inputs',str(src),'bind',False),('/output',str(out),'bind',True)],'mounts')
+              return info['State']['Pid'], info['State']['StartedAt'], info['State']['Running']
+          observe()
+          p=subprocess.Popen(['docker','start','-ai',cid],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          timer=threading.Timer(120, p.kill)
+          timer.start()
+          try:
+              ready=p.stdout.readline().strip()
+              check(re.fullmatch(r'READY mnt:\[\d+\] net:\[\d+\]',ready),'initial observation')
+              first=observe()
+              check(first[0]>0 and first[2], 'live compiler')
+              p.stdin.write('compile\n'); p.stdin.flush()
+              done=p.stdout.readline().strip()
+              check(done==ready.replace('READY','FINISHED',1),'final observation')
+              check(observe()==first,'same running compiler')
+              check([f.name for f in out.iterdir()]==['temoin.js'],'output inventory')
+              product=out/'temoin.js'
+              check(product.is_file() and not product.is_symlink() and product.stat().st_nlink==1 and product.stat().st_size==19,'output type and size')
+              check(digest(product)=='ede970b0b7396d573d9ec155c5c120a81f516c378c603f936d84227fc5fefd45','output checksum')
+              p.stdin.write('close\n'); p.stdin.flush()
+              p.stdin.close()
+              check(p.wait(timeout=10)==0 and docker('inspect','--format','{{.State.ExitCode}}',cid)=='0','compiler exit')
+          finally:
+              timer.cancel()
+              if p.poll() is None:
+                  p.kill()
+                  p.wait()
+          print('PASS compiler 5.9.3; loopback only; read-only inputs; unprivileged; same running process')
+          print('PASS output 19 bytes sha256 ede970b0b7396d573d9ec155c5c120a81f516c378c603f936d84227fc5fefd45')
+          PY
+      - name: Verify removal
+        if: always()
+        shell: bash
+        run: |
+          export WORKDIR="$RUNNER_TEMP/$WNAME"
+          set -euo pipefail
+          test -d "$WORKDIR" || exit 0
+          test "$(docker info --format '{{.ID}}')" = "$(cat "$WORKDIR/engine")"
+          if test -f "$WORKDIR/cid"; then
+            cid="$(cat "$WORKDIR/cid")"
+            [[ "$cid" =~ ^[0-9a-f]{64}$ ]]
+            test "$(docker inspect --format '{{index .Config.Labels "synthetic.witness"}}' "$cid")" = "$WNAME"
+            docker rm -f "$cid" >/dev/null
+            ids="$(docker container ls -a --no-trunc --format '{{.ID}}')"
+            if grep -Fxq "$cid" <<<"$ids"; then exit 1; fi
+          fi
+          names="$(docker container ls -a --format '{{.Names}}')"
+          if grep -Fxq "$WNAME" <<<"$names"; then exit 1; fi
+          if test -f "$WORKDIR/image-requested"; then
+            if docker image inspect "$IMAGE" >/dev/null 2>&1; then docker image rm "$IMAGE"; fi
+            if docker image inspect "$IMAGE" >/dev/null 2>"$WORKDIR/removed"; then exit 1; fi
+            grep -Ei 'no such (object|image)' "$WORKDIR/removed" >/dev/null
+          fi
+          test "$WORKDIR" = "$RUNNER_TEMP/witness-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -r -- "$WORKDIR"
+          test ! -e "$WORKDIR"
+          echo 'PASS temporary container and working directory absent; requested image released'
