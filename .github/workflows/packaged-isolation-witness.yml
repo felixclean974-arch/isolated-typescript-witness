@@ -1,0 +1,476 @@
+name: Native local services with packaged isolation
+on:
+  push:
+    branches: [packaged-isolation-witness-once]
+    paths: ['.github/workflows/packaged-isolation-witness.yml']
+permissions: {}
+jobs:
+  witness:
+    if: github.event.before == '1dfbe38d342100f33a4586643ff0e2a19e8655a4' && github.event.created == false && github.event.forced == false && github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify and install the Ubuntu isolation package
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          phase=runner
+          trap 'printf "INSTALL BLOCKED phase=%s\n" "$phase" >&2' ERR
+          test "$RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH" = github-hosted/Linux/X64
+          test "$GITHUB_RUN_NUMBER/$GITHUB_RUN_ATTEMPT" = 1/1
+          . /etc/os-release
+          test "$ID/$VERSION_CODENAME" = ubuntu/noble
+          test "$(dpkg --print-architecture)" = amd64
+          sudo -n true
+          phase=stage
+          stage=$(mktemp -d /var/tmp/native-witness-apt.XXXXXXXX)
+          inode=$(stat -c '%d:%i' "$stage")
+          printf 'WITNESS_APT_STAGE=%s\nWITNESS_APT_INODE=%s\n' "$stage" "$inode" >> "$GITHUB_ENV"
+          chmod 0711 "$stage"
+          mkdir -m 0755 "$stage/lists" "$stage/archives"
+          key=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+          test -r "$key"
+          printf 'deb [arch=amd64 signed-by=%s] https://archive.ubuntu.com/ubuntu noble main universe\n' "$key" > "$stage/ubuntu.list"
+          printf 'deb [arch=amd64 signed-by=%s] https://archive.ubuntu.com/ubuntu noble-updates main universe\n' "$key" >> "$stage/ubuntu.list"
+          printf 'deb [arch=amd64 signed-by=%s] https://security.ubuntu.com/ubuntu noble-security main universe\n' "$key" >> "$stage/ubuntu.list"
+          chmod 0644 "$stage/ubuntu.list"
+          opts=(-o "Dir::Etc::sourcelist=$stage/ubuntu.list" -o "Dir::Etc::sourceparts=-"
+                -o "Dir::State::lists=$stage/lists" -o "Dir::Cache::archives=$stage/archives"
+                -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -o APT::Update::Error-Mode=any
+                -o Acquire::AllowInsecureRepositories=false -o Acquire::AllowDowngradeToInsecureRepositories=false
+                -o APT::Get::AllowUnauthenticated=false -o Acquire::https::Verify-Peer=true
+                -o Acquire::Languages=none -o Acquire::Retries=0 -o Acquire::https::Timeout=25)
+          phase=signed-index
+          sudo -n apt-get "${opts[@]}" update -qq
+          for suite in noble noble-updates noble-security; do
+            release=( "$stage"/lists/*_dists_"$suite"_InRelease )
+            test "${#release[@]}" -eq 1
+            gpgv --keyring "$key" "${release[0]}" >/dev/null 2>&1
+            grep -qx 'Origin: Ubuntu' "${release[0]}"
+            grep -qx "Suite: $suite" "${release[0]}"
+          done
+          phase=package-plan
+          ver=$(apt-cache "${opts[@]}" policy bubblewrap | awk '/Candidate:/ {print $2}')
+          [[ "$ver" =~ ^[0-9][a-zA-Z0-9.+:~-]*$ ]]
+          expected=$(apt-cache "${opts[@]}" show "bubblewrap=$ver" | awk '/^SHA256:/ {print $2}' | sort -u)
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          prior=$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null || :)
+          case "$prior" in
+            installed) test "$(dpkg-query -W -f='${Version}' bubblewrap)" = "$ver"; pre=present ;;
+            ''|not-installed) test ! -e /usr/bin/bwrap; test ! -L /usr/bin/bwrap; pre=absent ;;
+            *) exit 1 ;;
+          esac
+          plan=$(sudo -n apt-get "${opts[@]}" -s --no-install-recommends --no-remove --reinstall install "bubblewrap=$ver")
+          test "$(printf '%s\n' "$plan" | awk '$1=="Inst" || $1=="Remv" || $1=="Purg" {print $1,$2}')" = "Inst bubblewrap"
+          phase=package-bytes
+          sudo -n apt-get "${opts[@]}" -y --download-only --no-install-recommends --no-remove --reinstall install "bubblewrap=$ver" >/dev/null
+          debs=( "$stage"/archives/*.deb )
+          test "${#debs[@]}" -eq 1
+          deb=${debs[0]}
+          test "$(dpkg-deb -f "$deb" Package)" = bubblewrap
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          test "$(dpkg-deb -f "$deb" Version)" = "$ver"
+          printf '%s  %s\n' "$expected" "$deb" | sha256sum --check --status
+          binsha=$(dpkg-deb --fsys-tarfile "$deb" | tar -xO -f - ./usr/bin/bwrap | sha256sum | cut -d' ' -f1)
+          printf '%s\n' "$ver" > "$stage/version"
+          printf '%s\n' "$binsha" > "$stage/binsha"
+          printf '%s\n' "$pre" > "$stage/prior"
+          phase=package-install
+          if test "$pre" = absent; then
+            sudo -n env DEBIAN_FRONTEND=noninteractive dpkg --install "$deb" >/dev/null
+          fi
+          phase=installed-identity
+          test "$(command -v bwrap)" = /usr/bin/bwrap
+          test "$(dpkg-query -W -f='${Status} ${Version}' bubblewrap)" = "install ok installed $ver"
+          printf '%s  /usr/bin/bwrap\n' "$binsha" | sha256sum --check --status
+          printf 'INSTALL PASS Ubuntu noble amd64 bubblewrap=%s path=/usr/bin/bwrap deb-sha256=%s\n' "$ver" "$expected"
+      - name: Observe local sign-in and database persistence
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          scripts=$(mktemp -d -- "$RUNNER_TEMP/receipt-scripts.XXXXXXXX")
+          cleanup_scripts() {
+            rm -f -- "$scripts/prepare.py" "$scripts/probe.py" "$scripts/supervise.py"
+            rmdir -- "$scripts"
+            test ! -e "$scripts"
+          }
+          trap cleanup_scripts EXIT
+          cat > "$scripts/prepare.py" <<'PYTHON'
+          from pathlib import Path
+          import hashlib
+          import shutil
+          import sys
+          import tarfile
+          import urllib.parse
+          import urllib.request
+          
+          root = Path(sys.argv[1])
+          if not root.is_dir():
+              raise RuntimeError("staging directory unavailable")
+          base = "https://github.com/supabase/"
+          allowed_hosts = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
+          
+          def permitted(url):
+              address = urllib.parse.urlsplit(url)
+              return address.scheme == "https" and address.hostname in allowed_hosts and address.port in (None, 443) and address.username is None
+          
+          class OfficialRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not permitted(newurl):
+                      raise RuntimeError("unapproved release host")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+          
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), OfficialRedirect())
+          def receive(url, dest, size, digest):
+              if not permitted(url):
+                  raise RuntimeError("unapproved URL")
+              with opener.open(url, timeout=40) as src, dest.open("xb") as out:
+                  seen = 0
+                  h = hashlib.sha256()
+                  while block := src.read(1048576):
+                      seen += len(block)
+                      if seen > size:
+                          raise RuntimeError("unexpected size")
+                      h.update(block)
+                      out.write(block)
+              if (seen, h.hexdigest()) != (size, digest):
+                  raise RuntimeError("release verification failed")
+          
+          cli_name = "supabase_3.5.0_linux_amd64.tar.gz"
+          archive = root / cli_name
+          receive(base + "cli/releases/download/v3.5.0/" + cli_name, archive, 64646695,
+                  "bde26c74b368a8f564e931fd2094c1549405ed62e047e42238eb8e38a9fa869c")
+          tool = root / "tool"
+          if not tool.is_dir() or any(tool.iterdir()):
+              raise RuntimeError("tool staging directory not empty")
+          with tarfile.open(archive, "r:gz") as tar:
+              for m in tar.getmembers():
+                  if not (m.isfile() or m.isdir()) or Path(m.name).is_absolute() or ".." in Path(m.name).parts:
+                      raise RuntimeError("unexpected CLI archive layout")
+              tar.extractall(tool, filter="data")
+          bins = [p for p in tool.rglob("supabase") if p.is_file()]
+          if len(bins) != 1:
+              raise RuntimeError("CLI binary not uniquely identified")
+          bins[0].chmod(0o755)
+          (tool / "entry").symlink_to(bins[0].relative_to(tool))
+          for tag, archive_size, archive_sha, meta_size, meta_sha in [
+              ("postgres-17.12.0.006-r0", 89689414, "1ecf4bff9f15927617af18ef27d7e407c3200efa5d1686614961b29d7babfd8c",
+               2127, "cd4445ed410f0659212d061642c5a8399eb8e0bbf134e4f91ff3290d0178cd37"),
+              ("auth-v2.199.0-r0", 11018011, "c16c386280fd3d154383265a14573b623c16a1b1727d5370bb216ca26365642e",
+               2214, "9a1e39caa864f5a5f3939e5e71fa57c2f3ecc9a78bfa5e9639cdc3fef2ad98ca"),
+          ]:
+              folder = root / "releases" / tag
+              folder.mkdir(parents=True)
+              for ext, size, sha in [("tar.zst", archive_size, archive_sha), ("manifest.json", meta_size, meta_sha)]:
+                  name = tag + "-linux-amd64." + ext
+                  receive(base + "slim-services/releases/download/" + tag + "/" + name, folder / name, size, sha)
+          print("Five official release objects verified")
+          PYTHON
+          cat > "$scripts/probe.py" <<'PYTHON'
+          from pathlib import Path
+          import functools
+          import http.server
+          import ipaddress
+          import json
+          import os
+          import platform
+          import secrets
+          import shlex
+          import socket
+          import subprocess as sp
+          import sys
+          import threading
+          import urllib.parse
+          import urllib.request
+          
+          def require(condition):
+              if not condition:
+                  raise RuntimeError("guard")
+          def report(text):
+              print(text, flush=True)
+          def cmd(*args, timeout=100):
+              return sp.run(args, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
+                            check=True, timeout=timeout, text=True).stdout
+          def ns(kind):
+              return os.stat("/proc/self/ns/" + kind).st_ino
+          def network_guard():
+              require({n for i, n in socket.if_nameindex()} == {"lo"})
+              require(not Path("/proc/net/route").read_text().splitlines()[1:])
+              require(ns("net") != int(sys.argv[1]) and ns("pid") != int(sys.argv[2]))
+              require(os.getuid() == 62001 and os.geteuid() == 62001)
+              status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+              require(int(status["CapEff"].strip(),16)==0 and status["NoNewPrivs"].strip()=="1")
+              require(not any(Path(p).exists() for p in ("/var/run/docker.sock","/home/runner","/github","/root/.config")))
+              require(tuple(map(int,platform.libc_ver()[1].split(".")[:2])) >= (2,35))
+              require(platform.machine()=="x86_64")
+          def local(url, schemes):
+              p = urllib.parse.urlsplit(url)
+              require(p.scheme in schemes and p.hostname is not None)
+              if p.hostname != "localhost":
+                  require(ipaddress.ip_address(p.hostname).is_loopback)
+              return p
+          
+          class SilentFiles(http.server.SimpleHTTPRequestHandler):
+              def log_message(self, *args):
+                  pass
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  raise RuntimeError("unexpected redirect")
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+          def send(url, key, authorization, payload):
+              local(url, {"http"})
+              req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                  headers={"apikey":key,"Authorization":"Bearer "+authorization,"Content-Type":"application/json"})
+              with opener.open(req, timeout=12) as res:
+                  require(res.status in (200, 201))
+                  return json.load(res)
+          cli = "/tool/entry"
+          name = "local-probe"
+          stage = "isolation"
+          def test():
+              global stage
+              network_guard()
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                  receiver.bind(("127.0.0.1",0))
+                  receiver.settimeout(2)
+                  sender.sendto(b"local",receiver.getsockname())
+                  require(receiver.recvfrom(8)[0] == b"local")
+              report("NAMESPACE %d %d" % (ns("net"),ns("pid")))
+              import time
+              until = time.monotonic() + 120
+              while not Path("/tool/.verified").is_file():
+                  require(time.monotonic() < until)
+                  time.sleep(0.1)
+              network_guard()
+              for p in (Path.home(),Path(os.environ["SUPABASE_HOME"]),Path("/tmp/project")):
+                  p.mkdir(mode=0o700,parents=True,exist_ok=True)
+              os.chdir("/tmp/project")
+              stage = "version"
+              require(any(s.lstrip("v")=="3.5.0" for s in cmd(cli,"--version").split()))
+              report("ISOLATION PASS; CLI 3.5.0; loopback only")
+              conf = Path("supabase/config.toml")
+              conf.parent.mkdir()
+              conf.write_text('project_id = "local-probe"\n[experimental]\nstack = true\n[db]\nmajor_version = 17\n[auth]\nenabled = true\n[auth.email]\nenable_confirmations = false\n[local_smtp]\nenabled = false\n')
+              stage = "native-start"
+              # This private loopback reader serves only the four already verified release files.
+              reader = http.server.ThreadingHTTPServer(("127.0.0.1",0), functools.partial(SilentFiles,directory="/releases"))
+              os.environ["SUPABASE_INTERNAL_SLIM_RELEASES_URL"] = "http://127.0.0.1:"+str(reader.server_address[1])
+              thread = threading.Thread(target=reader.serve_forever,daemon=True)
+              thread.start()
+              try:
+                  cmd(cli,"stack","start","--stack",name,"--runtime","native","--eager","--preparation","on-demand",
+                      "--exclude","rest,realtime,storage,functions,studio,mail,analytics,pooler",timeout=170)
+              finally:
+                  reader.shutdown()
+                  thread.join()
+                  reader.server_close()
+              stage = "runtime-and-local-endpoints"
+              meta = json.loads(cmd(cli,"stack","status","--stack",name,"--output-format","json"))
+              def native(v):
+                  if isinstance(v,dict):
+                      return v.get("runtime")=="native" or any(native(z) for z in v.values())
+                  return isinstance(v,list) and any(native(z) for z in v)
+              require(native(meta))
+              raw = cmd(cli,"stack","status","--stack",name,"--env","--output-format","text")
+              vals = {}
+              for line in raw.splitlines():
+                  key, sep, value = line.partition("=")
+                  if sep and key in {"API_URL","DB_URL","SERVICE_ROLE_KEY","ANON_KEY","SECRET_KEY","PUBLISHABLE_KEY"}:
+                      values=shlex.split(value)
+                      if len(values)==1: vals[key]=values[0]
+              api = vals["API_URL"].rstrip("/")
+              local(api,{"http"})
+              db = vals["DB_URL"]
+              d = local(db,{"postgres","postgresql"})
+              require(not d.query and not d.fragment)
+              network_guard()
+              stage = "local-auth"
+              email = "witness@example.invalid"
+              password = secrets.token_urlsafe(32)
+              admin = vals["SERVICE_ROLE_KEY"]
+              pub = vals["ANON_KEY"]
+              user = send(api+"/auth/v1/admin/users",admin,admin,
+                          {"email":email,"password":password,"email_confirm":True})
+              session = send(api+"/auth/v1/token?grant_type=password",pub,pub,
+                             {"email":email,"password":password})
+              require(user["id"] == session["user"]["id"] and session["user"]["email"] == email and bool(session["access_token"]))
+              report("AUTH PASS; confirmed synthetic identity signed in locally")
+              stage = "persisted-row"
+              binaries = sorted(Path("/usr/lib/postgresql").glob("*/bin/psql"))
+              require(bool(binaries))
+              def sql(statement):
+                  return cmd(str(binaries[-1]),"-X","-v","ON_ERROR_STOP=1","-At",db,"-c",statement)
+              sql("CREATE TABLE sample_receipt (n integer PRIMARY KEY); INSERT INTO sample_receipt VALUES (37);")
+              require(sql("SELECT n FROM sample_receipt;").strip()=="37")
+              network_guard()
+              report("SQL PASS; one row read using a second connection")
+              stage = "stack-removal"
+              cmd(cli,"stack","destroy","--stack",name,"--yes",timeout=50)
+              report("STACK DESTROY PASS")
+          try:
+              test()
+          except Exception:
+              report("BLOCKED phase="+stage)
+              sys.exit(1)
+          PYTHON
+          cat > "$scripts/supervise.py" <<'PYTHON'
+          from pathlib import Path
+          import os
+          import re
+          import shutil
+          import signal
+          import subprocess as sp
+          import sys
+          import tempfile
+          
+          def check(ok):
+              if not ok:
+                  raise RuntimeError("guard")
+          def output(text):
+              print(text, flush=True)
+          phase = "runner"
+          def cancel(*_):
+              raise InterruptedError()
+          signal.signal(signal.SIGTERM,cancel)
+          signal.signal(signal.SIGINT,cancel)
+          root = None
+          identity = None
+          spaces = None
+          ok = False
+          try:
+              check(os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted")
+              check(os.environ.get("RUNNER_OS")=="Linux" and os.environ.get("RUNNER_ARCH")=="X64")
+              check(os.environ.get("GITHUB_RUN_NUMBER")=="1" and os.environ.get("GITHUB_RUN_ATTEMPT")=="1")
+              check(shutil.which("bwrap") and shutil.which("setpriv") and Path("/usr/bin/python3").is_file())
+              check(sp.run(["sudo","-n","true"]).returncode==0)
+              base = Path(os.environ["RUNNER_TEMP"]).resolve()
+              root = Path(tempfile.mkdtemp(dir=base,prefix="local-stack-"))
+              stat = root.stat()
+              identity = (stat.st_dev,stat.st_ino)
+              inputs = root/"payload"
+              inputs.mkdir(mode=0o755)
+              (inputs/"tool").mkdir(mode=0o755)
+              (inputs/"releases").mkdir(mode=0o755)
+              for filename,content in {
+                  "passwd":"root:x:0:0:root:/root:/bin/false\nprobe:x:62001:62001:probe:/tmp/home:/bin/false\n",
+                  "group":"root:x:0:\nprobe:x:62001:\n",
+                  "hosts":"127.0.0.1 localhost\n::1 localhost\n",
+                  "nsswitch":"passwd: files\ngroup: files\nhosts: files\n",
+              }.items():
+                  (inputs/filename).write_text(content)
+                  (inputs/filename).chmod(0o644)
+              phase = "sandbox"
+              host_net = str(os.stat("/proc/self/ns/net").st_ino)
+              host_pid = str(os.stat("/proc/self/ns/pid").st_ino)
+              args = ["sudo","-n","/usr/bin/setpriv","--clear-groups","--","/usr/bin/bwrap",
+                  "--unshare-net","--unshare-pid","--unshare-ipc","--unshare-uts","--die-with-parent","--new-session",
+                  "--cap-drop","ALL","--uid","62001","--gid","62001","--clearenv",
+                  "--ro-bind","/usr","/usr","--tmpfs","/usr/local","--symlink","usr/bin","/bin",
+                  "--symlink","usr/sbin","/sbin","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64",
+                  "--proc","/proc","--dev","/dev","--perms","01777","--tmpfs","/dev/shm",
+                  "--perms","01777","--tmpfs","/tmp","--dir","/etc","--dir","/run",
+                  "--ro-bind",str(inputs/"tool"),"/tool","--ro-bind",str(inputs/"releases"),"/releases",
+                  "--ro-bind",sys.argv[2],"/probe.py"]
+              for file,target in (("passwd","passwd"),("group","group"),("hosts","hosts"),("nsswitch","nsswitch.conf")):
+                  args += ["--ro-bind",str(inputs/file),"/etc/"+target]
+              for k,v in {"PATH":"/usr/bin:/bin","HOME":"/tmp/home","USER":"probe","LOGNAME":"probe",
+                          "SUPABASE_HOME":"/tmp/home/state","LANG":"C.UTF-8","DO_NOT_TRACK":"1","NO_COLOR":"1"}.items():
+                  args += ["--setenv",k,v]
+              args += ["--chdir","/tmp","/usr/bin/setpriv","--no-new-privs","--","/usr/bin/python3","-I","/probe.py",host_net,host_pid]
+              # The outer timeout leaves time for cleanup before the job limit.
+              diagnostics = tempfile.TemporaryFile(dir=root)
+              p = sp.Popen(["timeout","--kill-after=8","330",*args],stdout=sp.PIPE,stderr=diagnostics,text=True)
+              try:
+                  for line in p.stdout:
+                      line = line.rstrip()
+                      hit = re.fullmatch(r"NAMESPACE ([0-9]+) ([0-9]+)",line)
+                      if hit:
+                          check(spaces is None and hit[1]!=host_net and hit[2]!=host_pid)
+                          spaces = tuple(int(i) for i in hit.groups())
+                          output("CONFINEMENT PASS; private namespaces, loopback verified, no external interface or IPv4 route, unprivileged")
+                          phase = "official-assets"
+                          sp.run(["/usr/bin/python3","-I",sys.argv[1],str(inputs)],check=True,stderr=sp.DEVNULL,timeout=110)
+                          (inputs/"tool"/".verified").touch(exist_ok=False)
+                          phase = "native-witness"
+                      elif line in ("ISOLATION PASS; CLI 3.5.0; loopback only",
+                                    "AUTH PASS; confirmed synthetic identity signed in locally",
+                                    "SQL PASS; one row read using a second connection",
+                                    "STACK DESTROY PASS") or re.fullmatch(r"BLOCKED phase=[a-z-]+",line):
+                          output(line)
+                  result = p.wait()
+                  if result != 0 and spaces is None:
+                      diagnostics.seek(0)
+                      reason = diagnostics.read(16000).lower()
+                      label = "not established"
+                      for word, category in ((b"operation not permitted","operation not permitted"),(b"permission denied","permission denied"),(b"unknown option","unsupported option"),(b"no such file or directory","required path unavailable")):
+                          if word in reason:
+                              label = category
+                              break
+                      output("CONFINEMENT BLOCKED; "+label)
+                  diagnostics.close()
+                  check(result==0 and spaces is not None)
+                  ok = True
+              finally:
+                  if p.poll() is None:
+                      p.terminate()
+                      p.wait(timeout=15)
+          except Exception:
+              output("STOP phase="+phase)
+          finally:
+              try:
+                  if spaces is not None:
+                      scan = "import os,sys\nwanted=tuple(map(int,sys.argv[1:]))\nfor p in os.listdir('/proc'):\n if p.isdigit():\n  for k,n in zip(('net','pid'),wanted):\n   try: i=os.stat('/proc/'+p+'/ns/'+k).st_ino\n   except (FileNotFoundError,ProcessLookupError): continue\n   if i==n: sys.exit(1)\n"
+                      sp.run(["sudo","-n","/usr/bin/python3","-I","-c",scan,*map(str,spaces)],check=True)
+                      output("PROCESS RETIREMENT PASS; no process in the recorded namespaces")
+                  if root is not None:
+                      s = root.lstat()
+                      check(root.parent==base and root.is_dir() and not root.is_symlink() and (s.st_dev,s.st_ino)==identity)
+                      shutil.rmtree(root)
+                      check(not root.exists())
+                      output("FILE RETIREMENT PASS; attributed staging directory absent")
+              except Exception:
+                  ok=False
+                  output("RETIREMENT INDETERMINATE")
+          sys.exit(0 if ok else 1)
+          PYTHON
+          /usr/bin/python3 -I "$scripts/supervise.py" "$scripts/prepare.py" "$scripts/probe.py"
+
+      - name: Verify removal of the attributed package and staging files
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          stage=${WITNESS_APT_STAGE:-}
+          if test -z "$stage"; then echo 'APT STAGING not allocated'; exit 0; fi
+          [[ "$stage" =~ ^/var/tmp/native-witness-apt\.[a-zA-Z0-9]{8}$ ]]
+          test ! -L "$stage"
+          test "$(stat -c '%d:%i' "$stage")" = "$WITNESS_APT_INODE"
+          if test -f "$stage/prior" && test "$(cat "$stage/prior")" = absent; then
+            state=$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null || :)
+            if test -n "$state" && test "$state" != not-installed; then
+              test "$(dpkg-query -W -f='${Version}' bubblewrap)" = "$(cat "$stage/version")"
+              printf '%s  /usr/bin/bwrap\n' "$(cat "$stage/binsha")" | sha256sum --check --status
+              sudo -n dpkg --purge bubblewrap >/dev/null
+            fi
+            test ! -e /usr/bin/bwrap && test ! -L /usr/bin/bwrap
+            state=$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null || :)
+            test -z "$state" || test "$state" = not-installed
+            echo 'PACKAGE RETIREMENT PASS newly attributed package absent'
+          fi
+          sudo -n /usr/bin/python3 -I - "$stage" "$WITNESS_APT_INODE" <<'PY'
+          import os, shutil, stat, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          s = p.lstat()
+          if p.parent != Path("/var/tmp") or not stat.S_ISDIR(s.st_mode) or f"{s.st_dev}:{s.st_ino}" != sys.argv[2]:
+              sys.exit(1)
+          shutil.rmtree(p)
+          if os.path.lexists(p):
+              sys.exit(1)
+          PY
+          echo 'APT STAGING RETIREMENT PASS'
