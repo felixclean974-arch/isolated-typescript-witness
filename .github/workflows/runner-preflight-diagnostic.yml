@@ -1,0 +1,108 @@
+name: Runner preflight diagnostic
+on:
+  push:
+    branches: [runner-preflight-diagnostic-once]
+    paths: ['.github/workflows/runner-preflight-diagnostic.yml']
+permissions: {}
+jobs:
+  diagnose:
+    if: github.event.before == '1dfbe38d342100f33a4586643ff0e2a19e8655a4' && github.event.created == false && github.event.forced == false && github.run_attempt == 1 && github.run_number == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Report individual runner prerequisites
+        shell: bash
+        run: |
+          set -eu
+          if ! test -f /usr/bin/python3 || ! test -x /usr/bin/python3; then
+            printf '%s\n' 'CHECK python3.bootstrap FAIL'
+            exit 1
+          fi
+          printf '%s\n' 'CHECK python3.bootstrap PASS'
+          /usr/bin/python3 -I - <<'PY'
+          import os
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+          
+          failed = []
+          def record(label, passed):
+              print("CHECK", label, "PASS" if passed else "FAIL", flush=True)
+              if not passed:
+                  failed.append(label)
+              return passed
+          
+          for key in ("ImageOS", "ImageVersion"):
+              value = os.environ.get(key, "")
+              if re.fullmatch(r"[a-zA-Z0-9._-]{1,48}", value):
+                  print("IMAGE", key, value)
+              else:
+                  print("IMAGE", key, "unreported")
+          
+          kind = os.environ.get("RUNNER_ENVIRONMENT")
+          record("hosted.kind", kind == "github-hosted")
+          print("RUNNER_KIND", kind if kind in ("github-hosted", "self-hosted") else ("unset" if kind is None else "other"))
+          record("hosted.os", os.environ.get("RUNNER_OS") == "Linux")
+          record("hosted.arch", os.environ.get("RUNNER_ARCH") == "X64")
+          record("run.first", os.environ.get("GITHUB_RUN_NUMBER") == "1")
+          record("attempt.first", os.environ.get("GITHUB_RUN_ATTEMPT") == "1")
+          record("tool.bwrap.on-path", shutil.which("bwrap") is not None)
+          record("tool.setpriv.on-path", shutil.which("setpriv") is not None)
+          record("tool.python3.absolute", Path("/usr/bin/python3").is_file())
+          sudo = shutil.which("sudo")
+          record("tool.sudo.on-path", sudo is not None)
+          try:
+              can_noop = sudo is not None and subprocess.run(
+                  ["sudo", "-n", "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+          except (OSError, subprocess.TimeoutExpired):
+              can_noop = False
+          record("sudo.noninteractive-noop", can_noop)
+          
+          raw = os.environ.get("RUNNER_TEMP")
+          present = record("temp.variable", bool(raw))
+          base = None
+          try:
+              if present and Path(raw).is_absolute():
+                  base = Path(raw).resolve(strict=True)
+              valid = base is not None and base.is_dir()
+          except (OSError, RuntimeError):
+              valid = False
+          record("temp.directory", valid)
+          created = None
+          identity = None
+          if valid:
+              try:
+                  created = Path(tempfile.mkdtemp(dir=base, prefix="preflight-empty-"))
+              except OSError:
+                  pass
+              record("temp.allocate", created is not None)
+              if created is not None:
+                  try:
+                      node = created.stat()
+                      identity = (node.st_dev, node.st_ino)
+                      observed = created.lstat()
+                      exact = (stat.S_ISDIR(observed.st_mode) and created.parent == base
+                               and identity == (observed.st_dev, observed.st_ino))
+                  except OSError:
+                      exact = False
+                  record("temp.stat-identity", exact)
+                  removed = False
+                  if exact:
+                      try:
+                          created.rmdir()
+                          removed = not os.path.lexists(created)
+                      except OSError:
+                          pass
+                  record("temp.withdrawn", removed)
+              else:
+                  print("TEMP no directory allocated")
+          else:
+              print("TEMP allocation not attempted")
+          print("RESULT", "FAIL " + ",".join(failed) if failed else "PASS")
+          sys.exit(1 if failed else 0)
+          PY
